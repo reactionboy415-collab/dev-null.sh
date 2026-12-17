@@ -73,14 +73,15 @@ final readonly class CreateCommit
             default => $linkPreview,
         };
 
-        return DB::transaction(function () use ($user, $body, $parent, $quotedCommit, $images, $imageDescriptions, $url, $poll, $replyRecipients, $organization, $guild): Commit {
+        $hasGoodReputation = $user->hasGoodReputation();
+
+        $commit = DB::transaction(function () use ($user, $body, $parent, $quotedCommit, $url, $poll, $replyRecipients, $organization, $guild, $hasGoodReputation): Commit {
             if ($guild instanceof Guild && Guild::query()->whereKey($guild->id)->sharedLock()->firstOrFail()->user_id === null) {
                 throw new GuildPaused;
             }
 
             $linkPreview = $url === null ? null : $this->createLinkPreview->handle($url);
             $createdAt = now();
-            $hasGoodReputation = $user->hasGoodReputation();
             $mentions = $this->mentionedUsers->get($body);
 
             $commit = Commit::query()->create([
@@ -101,64 +102,67 @@ final readonly class CreateCommit
             ]);
 
             $this->createCommitTopics->handle($commit, $this->mentionedOrganizations->get($body, $mentions));
-            $this->createCommitImages->handle($commit, $images, $imageDescriptions);
 
             if ($poll instanceof NewPoll) {
                 $this->createPoll($commit, $poll);
             }
 
-            if (($parent instanceof Commit || $quotedCommit instanceof Commit) && $commit->status === CommitStatus::Approved) {
-                $this->updateCommitHotScores->handle([$commit->id]);
-            }
-
-            $this->createReplyNotifications->handle($commit);
-            $this->createQuoteNotifications->handle($commit);
-            $this->createMentionNotifications->handle($commit);
-
-            // Only a person's first commit is announced to their followers, never an organization's.
-            if (! $organization instanceof Organization) {
-                $this->createFirstCommitNotifications->handle($commit);
-            }
-
-            if ($linkPreview instanceof LinkPreview && $linkPreview->fetched_at === null) {
-                dispatch(new UnfurlLink($linkPreview));
-            }
-
-            $this->createWorldReply->handle($commit);
-
-            if ($commit->status === CommitStatus::Approved
-                && $user->github_id !== CreateTomFriendship::GITHUB_ID
-            ) {
-                $tom = $this->tomQuery->get();
-
-                if ($tom instanceof User && $commit->isAddressedTo($tom)) {
-                    dispatch(new ReplyAsTom($commit->id));
-                }
-            }
-
-            if ($commit->status === CommitStatus::Approved && ! $organization instanceof Organization) {
-                dispatch(new CheckUserLevel($user))->afterCommit();
-            }
-
-            LinkCommitTopics::dispatchFor($commit);
-            ProcessCommitHeadlines::dispatchFor($commit);
-
-            if ($commit->status === CommitStatus::Pending && ! $hasGoodReputation) {
-                dispatch(new ModerateCommit($commit))->afterCommit();
-            }
-
-            if ($commit->body !== '') {
-                dispatch(new EmbedCommit($commit))->afterCommit();
-            }
-
-            $commit->status === CommitStatus::Approved
-                ? event(new CommitsUpdated([$commit], CommitUpdate::Visibility))
-                : event(new UsersUpdated($this->admins->ids(), UserUpdate::Moderation, ['commits' => [$commit->id]]));
-            event(new UsersUpdated([$user->id], UserUpdate::Commits));
-            event(new ProfilesUpdated([$commit->author_id]));
-
             return $commit;
         });
+
+        $this->createCommitImages->handle($commit, $images, $imageDescriptions);
+
+        if (($parent instanceof Commit || $quotedCommit instanceof Commit) && $commit->status === CommitStatus::Approved) {
+            $this->updateCommitHotScores->handle([$commit->id]);
+        }
+
+        $this->createReplyNotifications->handle($commit);
+        $this->createQuoteNotifications->handle($commit);
+        $this->createMentionNotifications->handle($commit);
+
+        // Only a person's first commit is announced to their followers, never an organization's.
+        if (! $organization instanceof Organization) {
+            $this->createFirstCommitNotifications->handle($commit);
+        }
+
+        if ($commit->link_preview_id && ($linkPreview = $commit->linkPreview) && $linkPreview->fetched_at === null) {
+            dispatch(new UnfurlLink($linkPreview));
+        }
+
+        $this->createWorldReply->handle($commit);
+
+        if ($commit->status === CommitStatus::Approved
+            && $user->github_id !== CreateTomFriendship::GITHUB_ID
+        ) {
+            $tom = $this->tomQuery->get();
+
+            if ($tom instanceof User && $commit->isAddressedTo($tom)) {
+                dispatch(new ReplyAsTom($commit->id));
+            }
+        }
+
+        if ($commit->status === CommitStatus::Approved && ! $organization instanceof Organization) {
+            dispatch(new CheckUserLevel($user))->afterCommit();
+        }
+
+        LinkCommitTopics::dispatchFor($commit);
+        ProcessCommitHeadlines::dispatchFor($commit);
+
+        if ($commit->status === CommitStatus::Pending && ! $hasGoodReputation) {
+            dispatch(new ModerateCommit($commit))->afterCommit();
+        }
+
+        if ($commit->body !== '') {
+            dispatch(new EmbedCommit($commit))->afterCommit();
+        }
+
+        $commit->status === CommitStatus::Approved
+            ? event(new CommitsUpdated([$commit], CommitUpdate::Visibility))
+            : event(new UsersUpdated($this->admins->ids(), UserUpdate::Moderation, ['commits' => [$commit->id]]));
+        event(new UsersUpdated([$user->id], UserUpdate::Commits));
+        event(new ProfilesUpdated([$commit->author_id]));
+
+        return $commit;
     }
 
     /**
